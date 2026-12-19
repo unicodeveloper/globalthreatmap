@@ -413,6 +413,206 @@ export async function getEntityResearch(entityName: string, options?: EntityOpti
   }
 }
 
+interface InstantResearchOptions {
+  accessToken?: string;
+  excludedSources?: string[];
+}
+
+interface InstantResearchResult {
+  success: boolean;
+  output?: string;
+  sources: Array<{ title: string; url: string }>;
+  error?: string;
+  requiresReauth?: boolean;
+  requiresCredits?: boolean;
+}
+
+async function runInstantResearch(
+  query: string,
+  options?: InstantResearchOptions
+): Promise<InstantResearchResult> {
+  // Use OAuth proxy if accessToken is provided
+  if (options?.accessToken) {
+    try {
+      const body: Record<string, any> = {
+        query,
+        mode: "instant",
+        output_formats: ["markdown"],
+      };
+      if (options.excludedSources?.length) {
+        body.search = { excluded_sources: options.excludedSources };
+      }
+
+      const createResult = await callViaProxy(
+        "/v1/deepresearch/tasks",
+        body,
+        options.accessToken
+      );
+
+      if (!createResult.success || !createResult.data?.deepresearch_id) {
+        return {
+          success: false,
+          sources: [],
+          error: createResult.error || "Failed to create instant research task",
+          requiresReauth: createResult.requiresReauth,
+          requiresCredits: createResult.requiresCredits,
+        };
+      }
+
+      const taskId = createResult.data.deepresearch_id;
+      const maxAttempts = 90; // 3 minutes at 2 second intervals
+      for (let i = 0; i < maxAttempts; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+
+        const statusResponse = await fetch(OAUTH_PROXY_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${options.accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            path: `/v1/deepresearch/tasks/${taskId}/status`,
+            method: "GET",
+          }),
+        });
+
+        if (!statusResponse.ok) {
+          if (statusResponse.status === 401 || statusResponse.status === 403) {
+            return {
+              success: false,
+              sources: [],
+              error: "Session expired",
+              requiresReauth: true,
+            };
+          }
+          if (statusResponse.status === 402) {
+            return {
+              success: false,
+              sources: [],
+              error: "Insufficient credits",
+              requiresCredits: true,
+            };
+          }
+          continue;
+        }
+
+        const statusData = await statusResponse.json();
+
+        if (statusData.status === "completed") {
+          const output =
+            typeof statusData.output === "string"
+              ? statusData.output
+              : statusData.markdown || JSON.stringify(statusData.output || "");
+          return {
+            success: true,
+            output,
+            sources: (statusData.sources || []).map(
+              (s: { title?: string; url?: string }) => ({
+                title: s.title || "Source",
+                url: s.url || "",
+              })
+            ),
+          };
+        }
+
+        if (statusData.status === "failed" || statusData.status === "cancelled") {
+          const errorMsg =
+            statusData.error ||
+            statusData.error_message ||
+            "Research task failed";
+          return {
+            success: false,
+            sources: [],
+            error: errorMsg,
+            requiresCredits: isCreditErrorMessage(errorMsg),
+          };
+        }
+      }
+
+      return {
+        success: false,
+        sources: [],
+        error: "Research timed out.",
+      };
+    } catch (error) {
+      const errorMsg =
+        error instanceof Error ? error.message : "Unknown error occurred";
+      return {
+        success: false,
+        sources: [],
+        error: errorMsg,
+        requiresCredits: isCreditErrorMessage(errorMsg),
+      };
+    }
+  }
+
+  // Self-hosted mode: use SDK directly with DeepResearch instant mode
+  try {
+    const valyu = getValyuClient();
+
+    const task = await valyu.deepresearch.create({
+      query,
+      mode: "instant",
+      outputFormats: ["markdown"],
+      ...(options?.excludedSources?.length && {
+        search: { excludedSources: options.excludedSources },
+      }),
+    });
+
+    if (!task.success || !task.deepresearch_id) {
+      const errorMsg =
+        task.error || task.error_message || "Failed to create instant research task";
+      return {
+        success: false,
+        sources: [],
+        error: errorMsg,
+        requiresCredits: isCreditErrorMessage(errorMsg),
+      };
+    }
+
+    const result = await valyu.deepresearch.wait(task.deepresearch_id, {
+      pollInterval: 2000,
+      maxWaitTime: 180000, // 3 minutes max for instant mode
+    });
+
+    if (result.status !== "completed") {
+      const errorMsg =
+        result.error ||
+        result.error_message ||
+        "Research did not complete successfully.";
+      return {
+        success: false,
+        sources: [],
+        error: errorMsg,
+        requiresCredits: isCreditErrorMessage(errorMsg),
+      };
+    }
+
+    const output =
+      typeof result.output === "string"
+        ? result.output
+        : result.markdown || JSON.stringify(result.output || "");
+
+    return {
+      success: true,
+      output,
+      sources: (result.sources || []).map((s) => ({
+        title: s.title || "Source",
+        url: s.url || "",
+      })),
+    };
+  } catch (error) {
+    const errorMsg =
+      error instanceof Error ? error.message : "Unknown error occurred";
+    return {
+      success: false,
+      sources: [],
+      error: errorMsg,
+      requiresCredits: isCreditErrorMessage(errorMsg),
+    };
+  }
+}
+
 interface EntityStreamChunk {
   type: "content" | "sources" | "done" | "error";
   content?: string;
@@ -434,90 +634,27 @@ export async function* streamEntityResearch(
 
 Be thorough but concise. Focus on verified facts from reliable sources.`;
 
-  // Use OAuth proxy if accessToken is provided
-  if (options?.accessToken) {
-    try {
-      const proxyResult = await callViaProxy(
-        "/v1/answer",
-        {
-          query,
-          excluded_sources: ["wikipedia.org"],
-        },
-        options.accessToken
-      );
+  const result = await runInstantResearch(query, {
+    accessToken: options?.accessToken,
+    excludedSources: ["wikipedia.org"],
+  });
 
-      if (!proxyResult.success) {
-        yield {
-          type: "error",
-          error: proxyResult.error || "Failed to get entity research",
-          requiresCredits: proxyResult.requiresCredits,
-        };
-        return;
-      }
-
-      const data = proxyResult.data;
-      if (data.contents) {
-        yield { type: "content", content: data.contents };
-      }
-      if (data.search_results) {
-        yield {
-          type: "sources",
-          sources: data.search_results.map((s: { title?: string; url?: string }) => ({
-            title: s.title || "Source",
-            url: s.url || "",
-          })),
-        };
-      }
-      yield { type: "done" };
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : "Unknown error occurred";
-      yield {
-        type: "error",
-        error: errorMsg,
-        requiresCredits: isCreditErrorMessage(errorMsg),
-      };
-    }
+  if (!result.success) {
+    yield {
+      type: "error",
+      error: result.error || "Failed to get entity research",
+      requiresCredits: result.requiresCredits,
+    };
     return;
   }
 
-  // Self-hosted mode: use SDK with streaming
-  const valyu = getValyuClient();
-
-  try {
-    const stream = await valyu.answer(query, {
-      excludedSources: ["wikipedia.org"],
-      streaming: true,
-    });
-
-    if (Symbol.asyncIterator in (stream as object)) {
-      for await (const chunk of stream as AsyncGenerator<{
-        type: string;
-        content?: string;
-        search_results?: Array<{ title?: string; url?: string }>;
-      }>) {
-        if (chunk.type === "content" && chunk.content) {
-          yield { type: "content", content: chunk.content };
-        } else if (chunk.type === "search_results" && chunk.search_results) {
-          yield {
-            type: "sources",
-            sources: chunk.search_results.map((s) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      }
-    }
-
-    yield { type: "done" };
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : "Unknown error occurred";
-    yield {
-      type: "error",
-      error: errorMsg,
-      requiresCredits: isCreditErrorMessage(errorMsg),
-    };
+  if (result.output) {
+    yield { type: "content", content: result.output };
   }
+  if (result.sources.length > 0) {
+    yield { type: "sources", sources: result.sources };
+  }
+  yield { type: "done" };
 }
 
 export async function searchEntityLocations(entityName: string, options?: EntityOptions) {
@@ -1182,64 +1319,35 @@ export async function getCountryConflicts(
   const pastQuery = `List all major historical wars, conflicts, and military engagements that ${country} has been involved in throughout history (excluding any ongoing conflicts). Include the dates, opposing parties, and brief outcomes for each conflict. Focus on conflicts that have ended.`;
   const currentQuery = `List all current, ongoing, or brewing conflicts, wars, military tensions, and security threats involving ${country} as of 2025-2026. Include active military operations, border disputes, civil unrest, terrorism threats, and geopolitical tensions. If there are no current conflicts, state that clearly.`;
 
-  type AnswerResponse = {
-    contents?: string;
-    search_results?: Array<{ title?: string; url?: string }>;
-  };
-
-  // Use OAuth proxy if accessToken is provided
-  if (options?.accessToken) {
-    const [pastResult, currentResult] = await Promise.all([
-      callViaProxy("/v1/answer", { query: pastQuery, excluded_sources: ["wikipedia.org"] }, options.accessToken),
-      callViaProxy("/v1/answer", { query: currentQuery, excluded_sources: ["wikipedia.org"] }, options.accessToken),
-    ]);
-
-    const pastData = pastResult.success ? pastResult.data : {};
-    const currentData = currentResult.success ? currentResult.data : {};
-
-    return {
-      past: {
-        answer: pastData.contents || "No historical conflict information found.",
-        sources: (pastData.search_results || []).map((s: { title?: string; url?: string }) => ({
-          title: s.title || "Source",
-          url: s.url || "",
-        })),
-      },
-      current: {
-        answer: currentData.contents || "No current conflict information found.",
-        sources: (currentData.search_results || []).map((s: { title?: string; url?: string }) => ({
-          title: s.title || "Source",
-          url: s.url || "",
-        })),
-      },
-    };
-  }
-
-  // Self-hosted mode: use SDK directly
-  const valyu = getValyuClient();
-
-  const [pastResponse, currentResponse] = await Promise.all([
-    valyu.answer(pastQuery, { excludedSources: ["wikipedia.org"] }),
-    valyu.answer(currentQuery, { excludedSources: ["wikipedia.org"] }),
+  const [pastResult, currentResult] = await Promise.all([
+    runInstantResearch(pastQuery, {
+      accessToken: options?.accessToken,
+      excludedSources: ["wikipedia.org"],
+    }),
+    runInstantResearch(currentQuery, {
+      accessToken: options?.accessToken,
+      excludedSources: ["wikipedia.org"],
+    }),
   ]);
 
-  const pastData = pastResponse as AnswerResponse;
-  const currentData = currentResponse as AnswerResponse;
+  if (pastResult.requiresCredits || currentResult.requiresCredits) {
+    throw new CreditError(
+      pastResult.error || currentResult.error || "Insufficient credits"
+    );
+  }
 
   return {
     past: {
-      answer: pastData.contents || "No historical conflict information found.",
-      sources: (pastData.search_results || []).map((s) => ({
-        title: s.title || "Source",
-        url: s.url || "",
-      })),
+      answer:
+        (pastResult.success && pastResult.output) ||
+        "No historical conflict information found.",
+      sources: pastResult.sources,
     },
     current: {
-      answer: currentData.contents || "No current conflict information found.",
-      sources: (currentData.search_results || []).map((s) => ({
-        title: s.title || "Source",
-        url: s.url || "",
-      })),
+      answer:
+        (currentResult.success && currentResult.output) ||
+        "No current conflict information found.",
+      sources: currentResult.sources,
     },
   };
 }
@@ -1259,129 +1367,60 @@ export async function* streamCountryConflicts(
 
   const pastQuery = `List all major historical wars, conflicts, and military engagements that ${country} has been involved in throughout history (excluding any ongoing conflicts). Include the dates, opposing parties, and brief outcomes for each conflict. Focus on conflicts that have ended.`;
 
-  // Use OAuth proxy if accessToken is provided (non-streaming)
-  if (options?.accessToken) {
-    try {
-      // Run both queries in parallel to cut wait time in half
-      const [currentResult, pastResult] = await Promise.all([
-        callViaProxy(
-          "/v1/answer",
-          { query: currentQuery, excluded_sources: ["wikipedia.org"] },
-          options.accessToken
-        ),
-        callViaProxy(
-          "/v1/answer",
-          { query: pastQuery, excluded_sources: ["wikipedia.org"] },
-          options.accessToken
-        ),
-      ]);
-
-      // Handle reauth/credit errors
-      if (currentResult.requiresReauth || pastResult.requiresReauth) {
-        yield { type: "error", error: "Session expired. Please sign in again." };
-        return;
-      }
-      if (currentResult.requiresCredits || pastResult.requiresCredits) {
-        yield { type: "error", error: "Insufficient credits. Please top up." };
-        return;
-      }
-
-      // Yield current conflicts
-      if (currentResult.success && currentResult.data) {
-        yield { type: "current_content", content: currentResult.data.contents || "No current conflicts found." };
-        if (currentResult.data.search_results) {
-          yield {
-            type: "current_sources",
-            sources: currentResult.data.search_results.map((s: { title?: string; url?: string }) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      } else {
-        yield { type: "current_content", content: "Unable to retrieve current conflicts." };
-        yield { type: "current_sources", sources: [] };
-      }
-
-      // Yield past conflicts
-      if (pastResult.success && pastResult.data) {
-        yield { type: "past_content", content: pastResult.data.contents || "No historical conflicts found." };
-        if (pastResult.data.search_results) {
-          yield {
-            type: "past_sources",
-            sources: pastResult.data.search_results.map((s: { title?: string; url?: string }) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      } else {
-        yield { type: "past_content", content: "Unable to retrieve historical conflicts." };
-        yield { type: "past_sources", sources: [] };
-      }
-
-      yield { type: "done" };
-    } catch (error) {
-      yield {
-        type: "error",
-        error: error instanceof Error ? error.message : "Unknown error occurred",
-      };
-    }
-    return;
-  }
-
-  // Self-hosted mode: use SDK with streaming
-  const valyu = getValyuClient();
-
   try {
-    const currentStream = await valyu.answer(currentQuery, {
+    // Launch both instant DeepResearch tasks in parallel to cut wait time in half
+    const currentPromise = runInstantResearch(currentQuery, {
+      accessToken: options?.accessToken,
       excludedSources: ["wikipedia.org"],
-      streaming: true,
+    });
+    const pastPromise = runInstantResearch(pastQuery, {
+      accessToken: options?.accessToken,
+      excludedSources: ["wikipedia.org"],
     });
 
-    if (Symbol.asyncIterator in (currentStream as object)) {
-      for await (const chunk of currentStream as AsyncGenerator<{
-        type: string;
-        content?: string;
-        search_results?: Array<{ title?: string; url?: string }>;
-      }>) {
-        if (chunk.type === "content" && chunk.content) {
-          yield { type: "current_content", content: chunk.content };
-        } else if (chunk.type === "search_results" && chunk.search_results) {
-          yield {
-            type: "current_sources",
-            sources: chunk.search_results.map((s) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      }
+    // Yield current conflicts as soon as ready while past conflicts finishes in parallel
+    const currentResult = await currentPromise;
+
+    if (currentResult.requiresReauth) {
+      yield { type: "error", error: "Session expired. Please sign in again." };
+      return;
+    }
+    if (currentResult.requiresCredits) {
+      yield { type: "error", error: "Insufficient credits. Please top up." };
+      return;
     }
 
-    const pastStream = await valyu.answer(pastQuery, {
-      excludedSources: ["wikipedia.org"],
-      streaming: true,
-    });
+    if (currentResult.success && currentResult.output) {
+      yield { type: "current_content", content: currentResult.output };
+      yield { type: "current_sources", sources: currentResult.sources };
+    } else {
+      yield {
+        type: "current_content",
+        content: "Unable to retrieve current conflicts.",
+      };
+      yield { type: "current_sources", sources: [] };
+    }
 
-    if (Symbol.asyncIterator in (pastStream as object)) {
-      for await (const chunk of pastStream as AsyncGenerator<{
-        type: string;
-        content?: string;
-        search_results?: Array<{ title?: string; url?: string }>;
-      }>) {
-        if (chunk.type === "content" && chunk.content) {
-          yield { type: "past_content", content: chunk.content };
-        } else if (chunk.type === "search_results" && chunk.search_results) {
-          yield {
-            type: "past_sources",
-            sources: chunk.search_results.map((s) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      }
+    const pastResult = await pastPromise;
+
+    if (pastResult.requiresReauth) {
+      yield { type: "error", error: "Session expired. Please sign in again." };
+      return;
+    }
+    if (pastResult.requiresCredits) {
+      yield { type: "error", error: "Insufficient credits. Please top up." };
+      return;
+    }
+
+    if (pastResult.success && pastResult.output) {
+      yield { type: "past_content", content: pastResult.output };
+      yield { type: "past_sources", sources: pastResult.sources };
+    } else {
+      yield {
+        type: "past_content",
+        content: "Unable to retrieve historical conflicts.",
+      };
+      yield { type: "past_sources", sources: [] };
     }
 
     yield { type: "done" };
